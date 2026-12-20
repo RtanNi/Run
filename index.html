@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>自訂馬拉松路線 & GPS 對照原型</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+  <style>
+    body { margin: 0; font-family: system-ui, -apple-system, sans-serif; display: flex; flex-direction: column; height: 100vh; }
+    #bar { padding: 8px; display: flex; flex-wrap: wrap; gap: 6px; background: #111827; color: #fff; align-items: center; }
+    button, label { background: #2563eb; color: #fff; border: 0; padding: 6px 10px; border-radius: 6px; font-size: 13px; cursor: pointer; }
+    button.secondary { background: #374151; }
+    #status { padding: 8px 12px; background: #f3f4f6; font-size: 14px; display: flex; gap: 14px; flex-wrap: wrap; }
+    #map { flex: 1; }
+    .warn { color: #b91c1c; font-weight: 700; }
+  </style>
+</head>
+<body>
+  <div id="bar">
+    <button id="btnDraw">畫路線：開</button>
+    <button id="btnUndo" class="secondary">復原點</button>
+    <button id="btnClear" class="secondary">清除</button>
+    <button id="btnExport" class="secondary">匯出 GPX</button>
+    <label class="secondary">匯入 GPX <input id="fileGpx" type="file" accept=".gpx" hidden /></label>
+    <button id="btnGps">開始 GPS 對照</button>
+  </div>
+  <div id="status">
+    <span>路線長度：<strong id="routeKm">0.00</strong> km</span>
+    <span>偏離距離：<strong id="offDist">-</strong> m</span>
+    <span id="alertText">等待定位</span>
+  </div>
+  <div id="map"></div>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script>
+    const map = L.map('map').setView([23.479, 120.449], 13); // 嘉義市區預設
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19 }).addTo(map);
+
+    let routePts = []; // [lat, lon]
+    let drawing = true;
+    let watchId = null;
+    const routeLine = L.polyline([], { color: '#ef4444', weight: 5 }).addTo(map);
+    const userMarker = L.circleMarker([23.479, 120.449], { radius: 8, color: '#2563eb', fillOpacity: 0.9 });
+
+    const toRad = d => d * Math.PI / 180;
+    function haversine(a, b) {
+      const R = 6371000;
+      const dLat = toRad(b[0] - a[0]), dLon = toRad(b[1] - a[1]);
+      const x = Math.sin(dLat/2)**2 + Math.cos(toRad(a[0]))*Math.cos(toRad(b[0]))*Math.sin(dLon/2)**2;
+      return 2 * R * Math.asin(Math.sqrt(x));
+    }
+
+    function distToSegmentMeters(p, a, b) {
+      // 局部平面投影近似（短距離誤差極小）
+      const lat0 = toRad(p[0]);
+      const kx = 111320 * Math.cos(lat0), ky = 110540;
+      const px = (p[1] - a[1]) * kx, py = (p[0] - a[0]) * ky;
+      const bx = (b[1] - a[1]) * kx, by = (b[0] - a[0]) * ky;
+      const len2 = bx*bx + by*by;
+      const t = len2 === 0 ? 0 : Math.max(0, Math.min(1, (px*bx + py*by) / len2));
+      const dx = px - t*bx, dy = py - t*by;
+      return Math.hypot(dx, dy);
+    }
+
+    function minDistToRoute(p) {
+      if (routePts.length < 2) return null;
+      let best = Infinity;
+      for (let i = 0; i < routePts.length - 1; i++) {
+        best = Math.min(best, distToSegmentMeters(p, routePts[i], routePts[i+1]));
+      }
+      return best;
+    }
+
+    function refreshRoute() {
+      routeLine.setLatLngs(routePts);
+      let meters = 0;
+      for (let i = 1; i < routePts.length; i++) meters += haversine(routePts[i-1], routePts[i]);
+      document.getElementById('routeKm').textContent = (meters / 1000).toFixed(2);
+    }
+
+    map.on('click', e => {
+      if (!drawing) return;
+      routePts.push([e.latlng.lat, e.latlng.lng]);
+      refreshRoute();
+    });
+
+    document.getElementById('btnDraw').onclick = e => {
+      drawing = !drawing;
+      e.target.textContent = `畫路線：${drawing ? '開' : '關'}`;
+    };
+    document.getElementById('btnUndo').onclick = () => { routePts.pop(); refreshRoute(); };
+    document.getElementById('btnClear').onclick = () => { routePts = []; refreshRoute(); };
+
+    document.getElementById('btnExport').onclick = () => {
+      const trkpts = routePts.map(([lat, lon]) => `<trkpt lat="${lat}" lon="${lon}"></trkpt>`).join('\n');
+      const gpx = `<?xml version="1.0" encoding="UTF-8"?><gpx version="1.1"><trk><trkseg>\n${trkpts}\n</trkseg></trk></gpx>`;
+      const blob = new Blob([gpx], { type: 'application/gpx+xml' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = 'custom-marathon.gpx';
+      a.click();
+    };
+
+    document.getElementById('fileGpx').onchange = async e => {
+      const text = await e.target.files[0].text();
+      const doc = new DOMParser().parseFromString(text, 'application/xml');
+      routePts = [...doc.querySelectorAll('trkpt')].map(n => [parseFloat(n.getAttribute('lat')), parseFloat(n.getAttribute('lon'))]);
+      refreshRoute();
+      if (routePts.length) map.fitBounds(routeLine.getBounds());
+    };
+
+    document.getElementById('btnGps').onclick = e => {
+      if (watchId !== null) {
+        navigator.geolocation.clearWatch(watchId);
+        watchId = null;
+        e.target.textContent = '開始 GPS 對照';
+        return;
+      }
+      if (!navigator.geolocation) return alert('此裝置不支援 GPS');
+      e.target.textContent = '停止 GPS';
+      watchId = navigator.geolocation.watchPosition(pos => {
+        const p = [pos.coords.latitude, pos.coords.longitude];
+        userMarker.addTo(map).setLatLng(p);
+        const d = minDistToRoute(p);
+        const offEl = document.getElementById('offDist');
+        const alertEl = document.getElementById('alertText');
+        if (d === null) {
+          offEl.textContent = '-';
+          alertEl.textContent = '請先畫路線或匯入 GPX';
+          return;
+        }
+        offEl.textContent = d.toFixed(0);
+        if (d > 30) {
+          alertEl.innerHTML = '<span class="warn">偏離路線！</span>';
+          if (navigator.vibrate) navigator.vibrate([200, 100, 200]);
+        } else {
+          alertEl.textContent = '路線符合中';
+        }
+      }, err => alert(err.message), { enableHighAccuracy: true, maximumAge: 1000 });
+    };
+  </script>
+</body>
+</html>
